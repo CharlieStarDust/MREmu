@@ -39,7 +39,13 @@ jobs:
           rm -f local.properties
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
-          ./gradlew assembleRelease --stacktrace
+          set -o pipefail
+          ./gradlew assembleRelease 2>&1 | tee ../build.log
+
+      - name: Show first compile errors
+        if: failure()
+        run: |
+          grep -n -E "FAILED:|error:|fatal error|undefined reference" build.log | head -25 || true
 
       - uses: actions/upload-artifact@v4
         with:
