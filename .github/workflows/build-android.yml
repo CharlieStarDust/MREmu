@@ -38,6 +38,104 @@ jobs:
           sed -i 's/target_link_libraries(MREmu Android /target_link_libraries(MREmu android /' MREmu/CMakeLists.txt
           grep -n "target_link_libraries(MREmu" MREmu/CMakeLists.txt
 
+      - name: Custom tweaks (keypad toggle button, resolution)
+        env:
+          RES_W: "240"   # ancho virtual (original: 240)
+          RES_H: "320"   # alto virtual (original: 320)
+        run: |
+          # Resolucion virtual del "telefono"
+          sed -i "s/int width = 240, height = 320;/int width = $RES_W, height = $RES_H;/" MREmu/Graphic.h
+          # Boton para ocultar/mostrar el teclado (el cuarto boton de arriba)
+          python3 - <<'PY'
+          import sys, pathlib
+
+          root = pathlib.Path("MREmu")
+
+          def patch(rel, old, new, count=1):
+              p = root / rel
+              s = p.read_text()
+              if s.count(old) != count:
+                  sys.exit(f"ERROR: {rel}: esperaba {count} coincidencia(s), hay {s.count(old)} para:\n{old}")
+              p.write_text(s.replace(old, new))
+              print("ok:", rel)
+
+          # 1) bandera global
+          patch("Device/KeyboardControl.h",
+          "#define MREMU_KEY_NONE\t\t\t(MREMU_KEY_PRINTSCREEN + 1)\n",
+          "#define MREMU_KEY_NONE\t\t\t(MREMU_KEY_PRINTSCREEN + 1)\n\ninline bool mremu_keypad_hidden = false;\n")
+
+          # 2) teclado: no dibujar ni responder cuando esta oculto
+          patch("Device/Keyboard.cpp",
+          "void Keyboard::draw(sf::RenderTarget* rt) {\n",
+          "void Keyboard::draw(sf::RenderTarget* rt) {\n\tif (mremu_keypad_hidden)\n\t\treturn;\n\n")
+          patch("Device/Keyboard.cpp",
+          "int Keyboard::find_key_by_pos(int px, int py) {\n",
+          "int Keyboard::find_key_by_pos(int px, int py) {\n\tif (mremu_keypad_hidden)\n\t\treturn MREMU_KEY_NONE;\n\n")
+
+          # 3) barra superior: el 4o boton (el de las 3 rayas) alterna el teclado
+          patch("Device/Menubar.cpp",
+          "bool Menubar::event(sf::Event& event) {\n",
+          """static bool is_toggle_button(const sf::Sprite& sp, int px, int py) {
+          \tif (!in_box(px, py, sp))
+          \t\treturn false;
+          \tfloat kw = (float)sp.getTextureRect().width / 4;
+          \treturn (int)((px - sp.getPosition().x) / kw) == 3;
+          }
+
+          bool Menubar::event(sf::Event& event) {
+          """)
+          patch("Device/Menubar.cpp",
+          """\t\tif (event.mouseButton.button == sf::Mouse::Button::Left)
+          \t\t\tkc.press_key(find_key_by_pos(event.mouseButton.x, event.mouseButton.y), kc.Mouse);
+          """,
+          """\t\tif (event.mouseButton.button == sf::Mouse::Button::Left) {
+          \t\t\tif (is_toggle_button(buttons_sp, event.mouseButton.x, event.mouseButton.y))
+          \t\t\t\tmremu_keypad_hidden = !mremu_keypad_hidden;
+          \t\t\telse
+          \t\t\t\tkc.press_key(find_key_by_pos(event.mouseButton.x, event.mouseButton.y), kc.Mouse);
+          \t\t}
+          """)
+          patch("Device/Menubar.cpp",
+          """\t\tkc.press_key(find_key_by_pos(event.touch.x, event.touch.y),
+          \t\t\t(KeyboardControl::key_source)(kc.Touch0 + event.touch.finger));
+          """,
+          """\t\tif (is_toggle_button(buttons_sp, event.touch.x, event.touch.y))
+          \t\t\tmremu_keypad_hidden = !mremu_keypad_hidden;
+          \t\telse
+          \t\t\tkc.press_key(find_key_by_pos(event.touch.x, event.touch.y),
+          \t\t\t\t(KeyboardControl::key_source)(kc.Touch0 + event.touch.finger));
+          """)
+
+          # 4) Device: recalcular el layout al alternar y centrar la pantalla
+          patch("Device/Device.cpp",
+          "\t\t}\n\t}\n}\n\nvoid Device::update_size() {\n",
+          """\t\t}
+          \t}
+
+          \tstatic bool last_hidden = false;
+          \tif (last_hidden != mremu_keypad_hidden) {
+          \t\tlast_hidden = mremu_keypad_hidden;
+          \t\tupdate_size();
+          \t}
+          }
+
+          void Device::update_size() {
+          """)
+          patch("Device/Device.cpp",
+          "\tscreen_sp.setPosition((win.getSize().x - graphic.width * scale) / 2, menubar_height * scale);\n",
+          """\tfloat pos_y = menubar_height * scale;
+          \tif (mremu_keypad_hidden) {
+          \t\tfloat free_h = win.getSize().y - (graphic.height * scale + pos_y);
+          \t\tif (free_h > 0)
+          \t\t\tpos_y += free_h / 2;
+          \t}
+          \tscreen_sp.setPosition((win.getSize().x - graphic.width * scale) / 2, pos_y);
+          """)
+          patch("Device/Device.cpp",
+          "\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n",
+          "\tif (!mremu_keypad_hidden)\n\t\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n")
+          PY
+
       - name: Build (release, signed with debug key)
         working-directory: Android
         run: |
