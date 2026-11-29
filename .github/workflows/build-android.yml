@@ -38,7 +38,7 @@ jobs:
           sed -i 's/target_link_libraries(MREmu Android /target_link_libraries(MREmu android /' MREmu/CMakeLists.txt
           grep -n "target_link_libraries(MREmu" MREmu/CMakeLists.txt
 
-      - name: Custom tweaks (keypad modes, resolution button)
+      - name: Custom tweaks (keypad modes, resolution button, notch)
         run: |
           python3 - <<'PY'
           import sys, pathlib
@@ -105,7 +105,8 @@ jobs:
           "#define MREMU_KEY_NONE\t\t\t(MREMU_KEY_PRINTSCREEN + 1)\n\n"
           "// 0 = flechas y numeros, 1 = solo flechas, 2 = solo numeros, 3 = oculto\n"
           "inline int mremu_keypad_mode = 0;\n"
-          "inline int mremu_ui_revision = 0;\n")
+          "inline int mremu_ui_revision = 0;\n"
+          "inline int mremu_top_inset = 0; // espacio para la camara frontal (px)\n")
 
           # ---------- Graphic: poder fijar el tamano antes de iniciar apps ----------
           patch("Graphic.h", "\tGraphic();\n",
@@ -175,7 +176,11 @@ jobs:
           \t\tsf::IntRect full;
           \t\tif (win_h - screen_h > win_w - screen_w) { // abajo: todo el ancho
           \t\t\tint y = screen_y + screen_h;
-          \t\t\tfull = { 0, y, win_w, std::max(win_h - y, 8) };
+          \t\t\tint h = std::max(win_h - y, 8);
+          \t\t\tint cap = (int)(win_w * 0.6f); // teclas menos altas
+          \t\t\tif (h > cap)
+          \t\t\t\th = cap;
+          \t\t\tfull = { 0, win_h - h, win_w, h };
           \t\t}
           \t\telse if (mremu_keypad_mode == 2) { // horizontal: lado izquierdo completo
           \t\t\tfull = { 0, menu_h, std::max(screen_x, 8), std::max(win_h - menu_h, 8) };
@@ -265,7 +270,7 @@ jobs:
           """)
           patch("Device/Device.cpp",
           "\tscreen_sp.setPosition((win.getSize().x - graphic.width * scale) / 2, menubar_height * scale);\n",
-          """\tfloat pos_y = menubar_height * scale;
+          """\tfloat pos_y = menubar_height * scale + top_inset;
           \tif (mremu_keypad_mode == 3) {
           \t\tfloat free_h = win.getSize().y - (graphic.height * scale + pos_y);
           \t\tif (free_h > 0)
@@ -275,7 +280,25 @@ jobs:
           """)
           patch("Device/Device.cpp",
           "\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n",
-          "\tif (mremu_keypad_mode != 3)\n\t\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n")
+          "\tif (mremu_keypad_mode != 3)\n\t\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale + top_inset);\n")
+
+          # glifos: tamano segun el lado menor de la tecla (evita numeros gigantes en teclas anchas)
+          patch("Device/Keyboard.cpp",
+          "\t\tint font_scale = std::max<int>(kw / 16, 1);\n",
+          "\t\tint font_scale = std::max<int>(std::min(kw, kh) / 16, 1);\n", count=2)
+
+          # ---------- espacio para la camara frontal (notch) ----------
+          TOP_INSET = "0.047f"   # fraccion del alto de la ventana; pon 0 para quitarlo
+
+          patch("Device/Menubar.cpp",
+          "\t\tsp.setPosition(scale + screen_corner, scale);\n",
+          "\t\tsp.setPosition(scale + screen_corner, scale + mremu_top_inset);\n")
+          patch("Device/Menubar.cpp",
+          "buttons_sp.setPosition(win_w - w - screen_corner, 0);",
+          "buttons_sp.setPosition(win_w - w - screen_corner, mremu_top_inset);")
+          patch("Device/Device.cpp",
+          "\tfloat scale_x = win.getSize().x / (float)graphic.width;\n\tfloat scale_y = win.getSize().y / (float)(graphic.height + menubar_height);\n",
+          "\tint top_inset = (win.getSize().y > win.getSize().x) ? (int)(win.getSize().y * " + TOP_INSET + ") : 0;\n\tmremu_top_inset = top_inset;\n\n\tfloat scale_x = win.getSize().x / (float)graphic.width;\n\tfloat scale_y = (win.getSize().y - top_inset) / (float)(graphic.height + menubar_height);\n")
           PY
 
       - name: Build (release, signed with debug key)
