@@ -21,6 +21,18 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-36"
+
+      - name: Download MRE SDK headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y innoextract
+          mkdir -p "$HOME/mre-sdk" && cd "$HOME/mre-sdk"
+          wget -q https://github.com/raspiduino/mre-sdk/releases/download/1.0.0/MRE_SDK_3.0.00.20_Normal_Eng.zip
+          unzip -q MRE_SDK_3.0.00.20_Normal_Eng.zip
+          innoextract MRE_SDK_3.0.00.20_Normal_Eng.exe
+          ls app/include | head -5
+          echo "MRE_SDK=$HOME/mre-sdk/app" >> "$GITHUB_ENV"
+
       - name: Build (release, signed with debug key)
         working-directory: Android
         run: |
