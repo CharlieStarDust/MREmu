@@ -40,8 +40,8 @@ jobs:
 
       - name: Custom tweaks (keypad toggle button, resolution)
         env:
-          RES_W: "240"   # ancho virtual (original: 240)
-          RES_H: "320"   # alto virtual (original: 320)
+          RES_W: "320"   # ancho virtual (original: 240)
+          RES_H: "480"   # alto virtual (original: 320)
         run: |
           # Resolucion virtual del "telefono"
           sed -i "s/int width = 240, height = 320;/int width = $RES_W, height = $RES_H;/" MREmu/Graphic.h
