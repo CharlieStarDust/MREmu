@@ -38,14 +38,8 @@ jobs:
           sed -i 's/target_link_libraries(MREmu Android /target_link_libraries(MREmu android /' MREmu/CMakeLists.txt
           grep -n "target_link_libraries(MREmu" MREmu/CMakeLists.txt
 
-      - name: Custom tweaks (keypad toggle button, resolution)
-        env:
-          RES_W: "320"   # ancho virtual (original: 240)
-          RES_H: "480"   # alto virtual (original: 320)
+      - name: Custom tweaks (keypad modes, resolution button)
         run: |
-          # Resolucion virtual del "telefono"
-          sed -i "s/int width = 240, height = 320;/int width = $RES_W, height = $RES_H;/" MREmu/Graphic.h
-          # Boton para ocultar/mostrar el teclado (el cuarto boton de arriba)
           python3 - <<'PY'
           import sys, pathlib
 
@@ -59,62 +53,210 @@ jobs:
               p.write_text(s.replace(old, new))
               print("ok:", rel)
 
-          # 1) bandera global
+          # ---------- Config.h (archivo nuevo): guarda resolucion y modo de teclado ----------
+          (root / "Config.h").write_text(r'''#pragma once
+          #include <fstream>
+          #include <string>
+          #include <filesystem>
+          #include "Path.h"
+          #include "Graphic.h"
+          #include "Device/KeyboardControl.h"
+
+          namespace Config {
+              inline bool hires = false;   // false = 240x320, true = 320x480
+
+              inline fs::path file() {
+                  return Path::get_screenshots_path().parent_path() / "config.txt";
+              }
+
+              inline void load() {
+                  std::ifstream f(file());
+                  std::string line;
+                  while (std::getline(f, line)) {
+                      auto eq = line.find('=');
+                      if (eq == std::string::npos) continue;
+                      std::string k = line.substr(0, eq);
+                      int v = std::atoi(line.substr(eq + 1).c_str());
+                      if (k == "hires") hires = (v != 0);
+                      else if (k == "keypad" && v >= 0 && v <= 3) mremu_keypad_mode = v;
+                  }
+              }
+
+              inline void save() {
+                  std::error_code ec;
+                  fs::create_directories(file().parent_path(), ec);
+                  std::ofstream f(file());
+                  f << "hires=" << (hires ? 1 : 0) << "\n";
+                  f << "keypad=" << mremu_keypad_mode << "\n";
+              }
+
+              inline void apply(Graphic& g) {
+                  load();
+                  if (hires)
+                      g.set_size(320, 480);
+              }
+          }
+          ''')
+          print("ok: Config.h")
+
+          # ---------- estado global ----------
           patch("Device/KeyboardControl.h",
           "#define MREMU_KEY_NONE\t\t\t(MREMU_KEY_PRINTSCREEN + 1)\n",
-          "#define MREMU_KEY_NONE\t\t\t(MREMU_KEY_PRINTSCREEN + 1)\n\ninline bool mremu_keypad_hidden = false;\n")
+          "#define MREMU_KEY_NONE\t\t\t(MREMU_KEY_PRINTSCREEN + 1)\n\n"
+          "// 0 = flechas y numeros, 1 = solo flechas, 2 = solo numeros, 3 = oculto\n"
+          "inline int mremu_keypad_mode = 0;\n"
+          "inline int mremu_ui_revision = 0;\n")
 
-          # 2) teclado: no dibujar ni responder cuando esta oculto
-          patch("Device/Keyboard.cpp",
-          "void Keyboard::draw(sf::RenderTarget* rt) {\n",
-          "void Keyboard::draw(sf::RenderTarget* rt) {\n\tif (mremu_keypad_hidden)\n\t\treturn;\n\n")
-          patch("Device/Keyboard.cpp",
-          "int Keyboard::find_key_by_pos(int px, int py) {\n",
-          "int Keyboard::find_key_by_pos(int px, int py) {\n\tif (mremu_keypad_hidden)\n\t\treturn MREMU_KEY_NONE;\n\n")
+          # ---------- Graphic: poder fijar el tamano antes de iniciar apps ----------
+          patch("Graphic.h", "\tGraphic();\n",
+          "\tGraphic();\n\n\tvoid alloc_buffers();\n\tvoid set_size(int w, int h);\n")
+          patch("Graphic.cpp",
+          "\tptr = this;\n\n\tscreen_tex.create(width, height);\n",
+          """\tptr = this;
 
-          # 3) barra superior: el 4o boton (el de las 3 rayas) alterna el teclado
+          \talloc_buffers();
+          }
+
+          void Graphic::set_size(int w, int h) {
+          \twidth = w;
+          \theight = h;
+          \talloc_buffers();
+          \tscreen_changed = true;
+          }
+
+          void Graphic::alloc_buffers()
+          {
+          \tscreen_tex.create(width, height);
+          """)
+
+          # ---------- MREmu.cpp: aplicar la config guardada ----------
+          patch("MREmu.cpp", '#include "Path.h"\n', '#include "Path.h"\n#include "Config.h"\n')
+          patch("MREmu.cpp", "\tPath::init();\n", "\tConfig::apply(graphic);\n\n\tPath::init();\n")
+
+          # ---------- Teclado: 4 modos que se adaptan al ancho ----------
+          patch("Device/Keyboard.cpp",
+          """void Keyboard::draw(sf::RenderTarget* rt) {
+          \tfor (int i = 0; i < kc.pkey.size(); ++i)
+          \t\tdraw_press_key(rt, kc.pkey[i].key_code);
+
+          \trt->draw(sp_left);
+          \trt->draw(sp_right);
+          }
+          """,
+          """void Keyboard::draw(sf::RenderTarget* rt) {
+          \tconst int m = mremu_keypad_mode;
+          \tif (m == 3)
+          \t\treturn;
+          \tconst bool show_left = (m != 1), show_right = (m != 2);
+
+          \tfor (int i = 0; i < kc.pkey.size(); ++i) {
+          \t\tint k = kc.pkey[i].key_code;
+          \t\tbool is_num = (VM_KEY_NUM1 <= k && k <= VM_KEY_NUM9) || k == VM_KEY_STAR || k == VM_KEY_NUM0 || k == VM_KEY_POUND;
+          \t\tif (is_num ? show_left : show_right)
+          \t\t\tdraw_press_key(rt, k);
+          \t}
+
+          \tif (show_left)
+          \t\trt->draw(sp_left);
+          \tif (show_right)
+          \t\trt->draw(sp_right);
+          }
+          """)
+          patch("Device/Keyboard.cpp",
+          "int Keyboard::find_key_by_pos(int px, int py) {\n\tif (in_box(px, py, sp_left)) {\n",
+          "int Keyboard::find_key_by_pos(int px, int py) {\n\tconst int m = mremu_keypad_mode;\n\tif (m == 3)\n\t\treturn MREMU_KEY_NONE;\n\n\tif (m != 1 && in_box(px, py, sp_left)) {\n")
+          patch("Device/Keyboard.cpp",
+          "\tif (in_box(px, py, sp_right)) {\n\t\tint x = sp_right.getPosition().x;",
+          "\tif (m != 2 && in_box(px, py, sp_right)) {\n\t\tint x = sp_right.getPosition().x;")
+          patch("Device/Keyboard.cpp",
+          "\t{\n\t\tint w = left.width, h = left.height;\n",
+          """\t// Modo de un solo bloque: ocupa todo el ancho disponible
+          \tif (mremu_keypad_mode == 1 || mremu_keypad_mode == 2) {
+          \t\tsf::IntRect full;
+          \t\tif (win_h - screen_h > win_w - screen_w) { // abajo: todo el ancho
+          \t\t\tint y = screen_y + screen_h;
+          \t\t\tfull = { 0, y, win_w, std::max(win_h - y, 8) };
+          \t\t}
+          \t\telse if (mremu_keypad_mode == 2) { // horizontal: lado izquierdo completo
+          \t\t\tfull = { 0, menu_h, std::max(screen_x, 8), std::max(win_h - menu_h, 8) };
+          \t\t}
+          \t\telse { // horizontal: lado derecho completo
+          \t\t\tfull = { screen_x + screen_w, menu_h, std::max(win_w - screen_x - screen_w, 8), std::max(win_h - menu_h, 8) };
+          \t\t}
+          \t\tif (mremu_keypad_mode == 1)
+          \t\t\tright = full;
+          \t\telse
+          \t\t\tleft = full;
+          \t}
+
+          \t{
+          \t\tint w = left.width, h = left.height;
+          """)
+
+          # ---------- Barra superior: 5 botones ----------
+          patch("Device/Menubar.cpp", '#include "../AppContext.h"\n', '#include "../AppContext.h"\n#include "../Config.h"\n')
+          patch("Device/Menubar.cpp",
+          "const int key_map[4] = {\n\tVM_KEY_VOL_UP, VM_KEY_VOL_DOWN, MREMU_KEY_PRINTSCREEN, MREMU_KEY_NONE\n};",
+          "const int key_map[5] = {\n\tVM_KEY_VOL_UP, VM_KEY_VOL_DOWN, MREMU_KEY_PRINTSCREEN, MREMU_KEY_NONE, MREMU_KEY_NONE\n};")
+          patch("Device/Menubar.cpp", "\t\tfloat kw = (float)w / 4;\n", "\t\tfloat kw = (float)w / 5;\n")
           patch("Device/Menubar.cpp",
           "bool Menubar::event(sf::Event& event) {\n",
-          """static bool is_toggle_button(const sf::Sprite& sp, int px, int py) {
-          \tif (!in_box(px, py, sp))
-          \t\treturn false;
-          \tfloat kw = (float)sp.getTextureRect().width / 4;
-          \treturn (int)((px - sp.getPosition().x) / kw) == 3;
+          r'''// Boton 4: cambia el modo del teclado. Boton 5: alterna 240x320 / 320x480 (al reiniciar).
+          static bool handle_ui_button(const sf::Sprite& sp, int px, int py) {
+              if (!in_box(px, py, sp))
+                  return false;
+              float kw = (float)sp.getTextureRect().width / 5;
+              int idx = (int)((px - sp.getPosition().x) / kw);
+              if (idx == 3)
+                  mremu_keypad_mode = (mremu_keypad_mode + 1) % 4;
+              else if (idx == 4)
+                  Config::hires = !Config::hires;
+              else
+                  return false;
+              Config::save();
+              ++mremu_ui_revision;
+              return true;
+          }
+
+          static const char16_t* button_label(int ix) {
+              switch (ix) {
+              case 0: return u"\u2795";
+              case 1: return u"\u2796";
+              case 2: return u"\u26F6";
+              case 3: {
+                  static const char16_t* k[4] = { u"\u2630", u"\u2B06", u"12", u"\u2014" };
+                  return k[mremu_keypad_mode & 3];
+              }
+              default:
+                  return Config::hires ? u"32" : u"24";
+              }
           }
 
           bool Menubar::event(sf::Event& event) {
-          """)
+          ''')
           patch("Device/Menubar.cpp",
-          """\t\tif (event.mouseButton.button == sf::Mouse::Button::Left)
-          \t\t\tkc.press_key(find_key_by_pos(event.mouseButton.x, event.mouseButton.y), kc.Mouse);
-          """,
-          """\t\tif (event.mouseButton.button == sf::Mouse::Button::Left) {
-          \t\t\tif (is_toggle_button(buttons_sp, event.mouseButton.x, event.mouseButton.y))
-          \t\t\t\tmremu_keypad_hidden = !mremu_keypad_hidden;
-          \t\t\telse
-          \t\t\t\tkc.press_key(find_key_by_pos(event.mouseButton.x, event.mouseButton.y), kc.Mouse);
-          \t\t}
-          """)
+          "\t\tif (event.mouseButton.button == sf::Mouse::Button::Left)\n\t\t\tkc.press_key(find_key_by_pos(event.mouseButton.x, event.mouseButton.y), kc.Mouse);\n",
+          "\t\tif (event.mouseButton.button == sf::Mouse::Button::Left && !handle_ui_button(buttons_sp, event.mouseButton.x, event.mouseButton.y))\n\t\t\tkc.press_key(find_key_by_pos(event.mouseButton.x, event.mouseButton.y), kc.Mouse);\n")
           patch("Device/Menubar.cpp",
-          """\t\tkc.press_key(find_key_by_pos(event.touch.x, event.touch.y),
-          \t\t\t(KeyboardControl::key_source)(kc.Touch0 + event.touch.finger));
-          """,
-          """\t\tif (is_toggle_button(buttons_sp, event.touch.x, event.touch.y))
-          \t\t\tmremu_keypad_hidden = !mremu_keypad_hidden;
-          \t\telse
-          \t\t\tkc.press_key(find_key_by_pos(event.touch.x, event.touch.y),
-          \t\t\t\t(KeyboardControl::key_source)(kc.Touch0 + event.touch.finger));
-          """)
+          "\t\tkc.press_key(find_key_by_pos(event.touch.x, event.touch.y),\n\t\t\t(KeyboardControl::key_source)(kc.Touch0 + event.touch.finger));\n",
+          "\t\tif (!handle_ui_button(buttons_sp, event.touch.x, event.touch.y))\n\t\t\tkc.press_key(find_key_by_pos(event.touch.x, event.touch.y),\n\t\t\t\t(KeyboardControl::key_source)(kc.Touch0 + event.touch.finger));\n")
+          patch("Device/Menubar.cpp", "int w = scaled_size * 4 + 1, h = scaled_size;", "int w = scaled_size * 5 + 1, h = scaled_size;")
+          patch("Device/Menubar.cpp",
+          "\t\tfor (int ix = 0; ix < 5; ++ix) {\n\t\t\tint x = ix * scaled_size + 1;",
+          "\t\tfor (int ix = 0; ix < 6; ++ix) {\n\t\t\tint x = ix * scaled_size + 1;")
+          patch("Device/Menubar.cpp",
+          "\t\tfor (int ix = 0; ix < 4; ++ix) {\n\t\t\tauto tex = u16text_to_texture(keys_marks[ix], sf::Color::White);",
+          "\t\tfor (int ix = 0; ix < 5; ++ix) {\n\t\t\tauto tex = u16text_to_texture(button_label(ix), sf::Color::White);")
 
-          # 4) Device: recalcular el layout al alternar y centrar la pantalla
+          # ---------- Device: relayout al cambiar, pantalla centrada si el teclado esta oculto ----------
           patch("Device/Device.cpp",
           "\t\t}\n\t}\n}\n\nvoid Device::update_size() {\n",
           """\t\t}
           \t}
 
-          \tstatic bool last_hidden = false;
-          \tif (last_hidden != mremu_keypad_hidden) {
-          \t\tlast_hidden = mremu_keypad_hidden;
+          \tstatic int last_rev = 0;
+          \tif (last_rev != mremu_ui_revision) {
+          \t\tlast_rev = mremu_ui_revision;
           \t\tupdate_size();
           \t}
           }
@@ -124,7 +266,7 @@ jobs:
           patch("Device/Device.cpp",
           "\tscreen_sp.setPosition((win.getSize().x - graphic.width * scale) / 2, menubar_height * scale);\n",
           """\tfloat pos_y = menubar_height * scale;
-          \tif (mremu_keypad_hidden) {
+          \tif (mremu_keypad_mode == 3) {
           \t\tfloat free_h = win.getSize().y - (graphic.height * scale + pos_y);
           \t\tif (free_h > 0)
           \t\t\tpos_y += free_h / 2;
@@ -133,7 +275,7 @@ jobs:
           """)
           patch("Device/Device.cpp",
           "\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n",
-          "\tif (!mremu_keypad_hidden)\n\t\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n")
+          "\tif (mremu_keypad_mode != 3)\n\t\tkeyboard.update_resize(win.getSize().x, win.getSize().y, menubar.getHeight() * scale);\n")
           PY
 
       - name: Build (release, signed with debug key)
