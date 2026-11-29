@@ -33,6 +33,11 @@ jobs:
           ls app/include | head -5
           echo "MRE_SDK=$HOME/mre-sdk/app" >> "$GITHUB_ENV"
 
+      - name: Fix library name case (Android -> android)
+        run: |
+          sed -i 's/target_link_libraries(MREmu Android /target_link_libraries(MREmu android /' MREmu/CMakeLists.txt
+          grep -n "target_link_libraries(MREmu" MREmu/CMakeLists.txt
+
       - name: Build (release, signed with debug key)
         working-directory: Android
         run: |
